@@ -1,4 +1,5 @@
 build/
+simulator-build/
 package/
 *.xcodeproj/
 *.ipa

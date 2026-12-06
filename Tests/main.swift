@@ -13,12 +13,18 @@ func fixture(_ cells: [Int], score: Int = 0) -> GameEngine {
 }
 
 let blank = Array(repeating: 0, count: 12)
+expect((0..<10).map { GameEngine.spawnValue(for: $0) }.filter { $0 == 2 }.count == 8, "80 percent probability of 2")
+expect((0..<10).map { GameEngine.spawnValue(for: $0) }.filter { $0 == 4 }.count == 2, "20 percent probability of 4")
 let initial = GameEngine()
 expect(initial.position.cells.filter { $0 > 0 }.count == 2, "two starting tiles")
 expect(!initial.canUndo, "no initial undo")
 var game = fixture([2, 2, 2, 2] + blank)
 expect(Array(game.shifted(.left).cells.prefix(4)) == [4, 4, 0, 0], "merge each tile once")
 expect(game.shifted(.left).score == 8, "merge score")
+let plan = game.plannedMove(.left)
+expect(plan.motions.map { $0.source } == [0,1,2,3], "each original tile has a slide")
+expect(plan.motions.map { $0.destination } == [0,0,1,1], "merge partners slide to same destination")
+expect(plan.mergedIndices == Set([0,1]), "merge pop targets")
 expect(Array(game.shifted(.right).cells.prefix(4)) == [0, 0, 4, 4], "right order")
 game = fixture([2, 2, 4, 0] + blank)
 expect(Array(game.shifted(.left).cells.prefix(4)) == [4, 4, 0, 0], "no chain merge")
@@ -62,6 +68,12 @@ for _ in 0..<30 {
         let old = randomGame.position
         let direction = Direction.allCases.randomElement()!
         let shifted = randomGame.shifted(direction)
+        let motionPlan = randomGame.plannedMove(direction)
+        expect(Set(motionPlan.motions.map { $0.source }) == Set(old.cells.indices.filter { old.cells[$0] != 0 }), "animation covers every source once")
+        expect(motionPlan.motions.count == old.cells.filter { $0 != 0 }.count, "animation has no duplicate source")
+        var animatedCells = Array(repeating: 0, count: 16)
+        for motion in motionPlan.motions { animatedCells[motion.destination] += motion.value }
+        expect(animatedCells == shifted.cells, "animation destinations match rules in every direction")
         expect(shifted.cells.reduce(0,+) == old.cells.reduce(0,+), "move conserves tile sum")
         if randomGame.move(direction) {
             let sumDelta = randomGame.position.cells.reduce(0,+) - old.cells.reduce(0,+)

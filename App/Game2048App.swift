@@ -6,9 +6,23 @@ struct Game2048App: App {
     var body: some Scene { WindowGroup { GameView() } }
 }
 
+struct RenderTile: Identifiable {
+    let id: UUID
+    var index: Int
+    var value: Int
+    var scale: CGFloat = 1
+
+    init(id: UUID = UUID(), index: Int, value: Int, scale: CGFloat = 1) {
+        self.id = id; self.index = index; self.value = value; self.scale = scale
+    }
+}
+
 @MainActor
 final class GameStore: ObservableObject {
     @Published var game: GameEngine
+    @Published var tiles: [RenderTile] = []
+    @Published var isAnimating = false
+    private var animationTask: Task<Void, Never>?
     private let key = "quiet2048.save.v1"
 
     init() {
@@ -21,20 +35,72 @@ final class GameStore: ObservableObject {
            }) {
             game = saved
         } else { game = GameEngine() }
+        syncTiles()
     }
 
     func save() {
         if let data = try? JSONEncoder().encode(game) { UserDefaults.standard.set(data, forKey: key) }
     }
-    func move(_ direction: Direction) {
-        guard !game.hasWon || game.position.continued else { return }
-        if game.move(direction) {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            save()
+    private func syncTiles() {
+        tiles = game.position.cells.enumerated().compactMap { index, value in
+            value == 0 ? nil : RenderTile(index: index, value: value)
         }
     }
-    func undo() { game.undo(); save() }
-    func restart() { game.newGame(); save() }
+
+    func move(_ direction: Direction, animated: Bool) {
+        guard !isAnimating, !game.hasWon || game.position.continued else { return }
+        let plan = game.plannedMove(direction)
+        let oldTiles = tiles
+        guard game.move(direction) else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        save()
+        guard animated else { syncTiles(); return }
+        isAnimating = true
+        // Keep each original tile's identity while it travels to its destination.
+        withAnimation(.easeInOut(duration: 0.14)) {
+            tiles = plan.motions.compactMap { motion in
+                guard var tile = oldTiles.first(where: { $0.index == motion.source }) else { return nil }
+                tile.index = motion.destination
+                return tile
+            }
+        }
+        animationTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 140_000_000)
+                guard !Task.isCancelled else { return }
+                var settled: [RenderTile] = []
+                for index in 0..<16 where self.game.position.cells[index] != 0 {
+                    let value = self.game.position.cells[index]
+                    if let motion = plan.motions.first(where: { $0.destination == index }),
+                       let old = oldTiles.first(where: { $0.index == motion.source }) {
+                        settled.append(RenderTile(id: old.id, index: index, value: value,
+                                                  scale: plan.mergedIndices.contains(index) ? 1.13 : 1))
+                    } else {
+                        settled.append(RenderTile(index: index, value: value, scale: 0.05))
+                    }
+                }
+                // Merged numbers and the new tile appear after the slide finishes.
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { self.tiles = settled }
+                try await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.spring(response: 0.18, dampingFraction: 0.65)) {
+                    for index in self.tiles.indices { self.tiles[index].scale = 1 }
+                }
+                try await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { return }
+                self.isAnimating = false
+            } catch { /* Undo/restart cancels the in-flight presentation. */ }
+        }
+    }
+    private func cancelAnimation() {
+        animationTask?.cancel()
+        animationTask = nil
+        isAnimating = false
+    }
+    func undo() { cancelAnimation(); game.undo(); syncTiles(); save() }
+    func restart() { cancelAnimation(); game.newGame(); syncTiles(); save() }
     func keepPlaying() { game.position.continued = true; save() }
 }
 
@@ -61,7 +127,7 @@ struct GameView: View {
                         }
                     }
                     HStack(spacing: 12) {
-                        Button(action: { animated { store.undo() } }) {
+                        Button(action: { store.undo() }) {
                             Label("回撤 \(store.game.history.count)", systemImage: "arrow.uturn.backward")
                                 .frame(maxWidth: .infinity, minHeight: 48)
                         }
@@ -104,32 +170,46 @@ struct GameView: View {
     }
 
     private var board: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
-            ForEach(0..<16, id: \.self) { index in
-                let value = store.game.position.cells[index]
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(tileColor(value))
-                    .aspectRatio(1, contentMode: .fit)
-                    .overlay {
-                        Text(value == 0 ? "" : "\(value)")
-                            .font(.system(size: value >= 1024 ? 25 : 33, weight: .bold, design: .rounded))
-                            .minimumScaleFactor(0.35).lineLimit(1).padding(4)
-                            .foregroundStyle(value >= 8 ? .white : ink)
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("第\(index / 4 + 1)行，第\(index % 4 + 1)列，\(value == 0 ? "空格" : String(value))")
+        GeometryReader { geometry in
+            let cell = (geometry.size.width - 24) / 4
+            ZStack(alignment: .topLeading) {
+                ForEach(0..<16, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(tileColor(0))
+                        .frame(width: cell, height: cell)
+                        .position(x: CGFloat(index % 4) * (cell + 8) + cell / 2,
+                                  y: CGFloat(index / 4) * (cell + 8) + cell / 2)
+                        .accessibilityHidden(true)
+                }
+                ForEach(store.tiles) { tile in
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(tileColor(tile.value))
+                        .overlay {
+                            Text("\(tile.value)")
+                                .font(.system(size: tile.value >= 1024 ? 25 : 33, weight: .bold, design: .rounded))
+                                .minimumScaleFactor(0.35).lineLimit(1).padding(4)
+                                .foregroundStyle(tile.value >= 8 ? .white : ink)
+                        }
+                        .frame(width: cell, height: cell)
+                        .scaleEffect(tile.scale)
+                        .position(x: CGFloat(tile.index % 4) * (cell + 8) + cell / 2,
+                                  y: CGFloat(tile.index / 4) * (cell + 8) + cell / 2)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("第\(tile.index / 4 + 1)行，第\(tile.index % 4 + 1)列，\(tile.value)")
+                }
             }
         }
+        .aspectRatio(1, contentMode: .fit)
         .padding(10)
         .background(Color(red: 0.76, green: 0.77, blue: 0.71), in: RoundedRectangle(cornerRadius: 20))
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 20).onEnded { gesture in
             let x = gesture.translation.width
             let y = gesture.translation.height
-            animated { store.move(abs(x) > abs(y) ? (x > 0 ? .right : .left) : (y > 0 ? .down : .up)) }
+            store.move(abs(x) > abs(y) ? (x > 0 ? .right : .left) : (y > 0 ? .down : .up), animated: !reduceMotion)
         })
         .overlay {
-            if showWin || store.game.isOver {
+            if !store.isAnimating && (showWin || store.game.isOver) {
                 VStack(spacing: 16) {
                     Text(showWin ? "合成 2048！" : "这局很精彩")
                         .font(.title2.bold())
@@ -138,7 +218,7 @@ struct GameView: View {
                     if showWin {
                         Button("继续挑战") { store.keepPlaying() }.buttonStyle(.borderedProminent).tint(ink)
                     } else if store.game.canUndo {
-                        Button("回撤一步") { animated { store.undo() } }.buttonStyle(.borderedProminent).tint(ink)
+                        Button("回撤一步") { store.undo() }.buttonStyle(.borderedProminent).tint(ink)
                     }
                     Button("新游戏") { confirmRestart = true }.buttonStyle(.bordered).tint(ink)
                 }
@@ -159,13 +239,9 @@ struct GameView: View {
     }
 
     private func directionButton(_ direction: Direction, _ icon: String, _ label: String) -> some View {
-        Button(action: { animated { store.move(direction) } }) {
+        Button(action: { store.move(direction, animated: !reduceMotion) }) {
             Image(systemName: icon).frame(maxWidth: .infinity, minHeight: 44)
         }.buttonStyle(.bordered).tint(ink).accessibilityLabel(label)
-    }
-
-    private func animated(_ action: () -> Void) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12), action)
     }
 
     private func tileColor(_ value: Int) -> Color {
