@@ -1,0 +1,8 @@
+build/
+*.xcodeproj/
+*.xcuserstate
+.DS_Store
+*.p12
+*.mobileprovision
+*.ipa
+Config/

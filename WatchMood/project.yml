@@ -1,0 +1,55 @@
+name: WatchMood
+options:
+  bundleIdPrefix: com.example
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    GENERATE_INFOPLIST_FILE: YES
+targets:
+  WatchMood:
+    type: application
+    platform: iOS
+    deploymentTarget: '17.0'
+    sources: [Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.WatchMood
+        TARGETED_DEVICE_FAMILY: '1'
+    info:
+      path: Config/iOS-Info.plist
+      properties:
+        CFBundleDisplayName: 心绪
+        UILaunchScreen: {}
+        NSHealthShareUsageDescription: 读取 HRV 以展示你的个人生理趋势，数据仅在本机处理。
+    entitlements:
+      path: Config/iOS.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+    dependencies:
+      - target: WatchMoodWatch
+        embed: true
+  WatchMoodWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: '10.0'
+    sources: [Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.WatchMood.watchkitapp
+        SKIP_INSTALL: YES
+    info:
+      path: Config/watchOS-Info.plist
+      properties:
+        CFBundleDisplayName: 心绪
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: com.example.WatchMood
+        NSHealthShareUsageDescription: 读取 HRV 以展示你的个人生理趋势，数据仅在本机处理。
+    entitlements:
+      path: Config/watchOS.entitlements
+      properties:
+        com.apple.developer.healthkit: true
+schemes:
+  WatchMood:
+    build:
+      targets:
+        WatchMood: all
