@@ -1,0 +1,46 @@
+name: Build Soma for iPhone
+on:
+  push:
+    branches: [soma-iphone-build]
+    paths: ['.github/workflows/soma-iphone.yml']
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: heisenbuggs/Soma
+          ref: f09348665f5ec156a2c6ac185bc1650f4b465752
+          persist-credentials: false
+      - name: Compile and package iPhone app
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Soma.xcodeproj/project.pbxproj")
+          lines = p.read_text().splitlines(keepends=True)
+          for item in ["DE2C6BA02F69D03000BC222F /* Embed Foundation Extensions */,", "DE2C6C012F69D0FE00BC222F /* PBXTargetDependency */,"]:
+              assert sum(line.strip() == item for line in lines) == 1
+              lines = [line for line in lines if line.strip() != item]
+          p.write_text("".join(lines))
+          PY
+          xcodebuild -project Soma.xcodeproj -target Soma -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO SWIFT_VERSION=5.0 ARCHS=arm64 SYMROOT="$RUNNER_TEMP/products" build
+          mkdir -p Payload
+          ditto "$RUNNER_TEMP/products/Release-iphoneos/Soma.app" Payload/Soma.app
+          lipo -verify_arch arm64 Payload/Soma.app/Soma
+          plutil -extract NSHealthShareUsageDescription raw Payload/Soma.app/Info.plist
+          cp Soma/Soma.entitlements "$RUNNER_TEMP/health.plist"
+          /usr/libexec/PlistBuddy -c 'Delete :com.apple.security.application-groups' "$RUNNER_TEMP/health.plist"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/health.plist" Payload/Soma.app
+          codesign --verify Payload/Soma.app
+          zip -qry Soma.ipa Payload
+          unzip -tq Soma.ipa
+          shasum -a 256 Soma.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Soma-iPhone
+          path: Soma.ipa
+          if-no-files-found: error
