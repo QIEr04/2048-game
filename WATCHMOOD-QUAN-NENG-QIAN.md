@@ -1,8 +1,12 @@
 # 使用全能签试装 WatchMood
 
+已通过手机和手表编译、10 项基线边界检查及内嵌 Watch App 结构验证。尚未签名或真机测试。
+
+[直接下载 GitHub 构建产物](https://github.com/QIEr04/2048-game/actions/runs/48597302171/artifacts/16429813007)（需登录）。
+
 ## 下载
 
-在 Safari 登录 GitHub，打开 [增强版构建运行](https://github.com/QIEr04/2048-game/actions/runs/48594888414)。确认运行成功后，在 Artifacts 下载 WatchMood-unsigned-IPA，保存到“文件”并解压外层 ZIP，取出 WatchMood-unsigned.ipa。
+在 Safari 登录 GitHub，打开 [增强版构建运行](https://github.com/QIEr04/2048-game/actions/runs/48597302171)。确认运行成功后，在 Artifacts 下载 WatchMood-unsigned-IPA，保存到“文件”并解压外层 ZIP，取出 WatchMood-unsigned.ipa。
 
 ## 全能签操作
 
