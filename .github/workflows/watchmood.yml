@@ -1,4 +1,4 @@
-name: Build iPhone and Watch
+name: WatchMood IPA
 on:
   push:
     branches: [codex/watchmood]
@@ -17,6 +17,10 @@ jobs:
         working-directory: WatchMood
     steps:
       - uses: actions/checkout@v4
+      - name: Test personal baseline and stale data
+        run: |
+          swiftc Shared/TrendEngine.swift Tests/main.swift -o "$RUNNER_TEMP/watchmood-tests"
+          "$RUNNER_TEMP/watchmood-tests"
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -24,10 +28,14 @@ jobs:
       - name: Compile iPhone and embedded Watch app
         run: |
           set -o pipefail
-          xcodebuild -project WatchMood.xcodeproj -scheme WatchMood -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project WatchMood.xcodeproj -scheme WatchMood -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Verify Watch app and package unsigned IPA
+        run: python3 Scripts/package.py
       - uses: actions/upload-artifact@v4
         with:
-          name: WatchMood-unsigned-device-build
-          path: WatchMood/build/Build/Products/Debug-iphoneos/*.app
+          name: WatchMood-unsigned-IPA
+          path: |
+            WatchMood/WatchMood-unsigned.ipa
+            WatchMood/INSTALL.md
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
