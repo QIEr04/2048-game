@@ -22,6 +22,9 @@ final class GameStore: ObservableObject {
     @Published var game: GameEngine
     @Published var tiles: [RenderTile] = []
     @Published var isAnimating = false
+    @Published private(set) var isAutoPlaying = false
+    @Published private(set) var autoSteps = 0
+    private var autoTask: Task<Void, Never>?
     private var animationTask: Task<Void, Never>?
     let library: SaveLibrary
     @Published var warning: String?
@@ -55,14 +58,59 @@ final class GameStore: ObservableObject {
         }
     }
 
+    func startAutoPlay(animated: Bool) throws {
+        guard !isAutoPlaying, !game.isOver else { return }
+        try library.write(game, to: .beforeAuto)
+        autoSteps = 0
+        isAutoPlaying = true
+        autoTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                // Wait for the previous slide to settle before planning the next one.
+                do { try await Task.sleep(nanoseconds: 410_000_000) }
+                catch { return }
+                guard let snapshot = self?.game else { return }
+                if self?.isAnimating == true { continue }
+                let direction = await AutoPlayer.choose(in: snapshot)
+                guard !Task.isCancelled, let store = self, store.isAutoPlaying else { return }
+                guard let direction, store.game.position == snapshot.position else {
+                    store.stopAutoPlay()
+                    return
+                }
+                store.play(direction, animated: animated, automatic: true)
+                if store.game.position.cells == snapshot.position.cells || store.game.isOver {
+                    store.stopAutoPlay()
+                    return
+                }
+            }
+        }
+    }
+
+    func stopAutoPlay() {
+        autoTask?.cancel()
+        autoTask = nil
+        isAutoPlaying = false
+    }
+
     func move(_ direction: Direction, animated: Bool) {
-        guard !isAnimating, !game.hasWon || game.position.continued else { return }
+        if isAutoPlaying {
+            stopAutoPlay()
+            if isAnimating { cancelAnimation(); syncTiles() }
+        }
+        play(direction, animated: animated, automatic: false)
+    }
+
+    private func play(_ direction: Direction, animated: Bool, automatic: Bool) {
+        guard !isAnimating, automatic || !game.hasWon || game.position.continued else { return }
         let plan = game.plannedMove(direction)
         let oldTiles = tiles
         guard game.move(direction) else { return }
+        if automatic {
+            autoSteps += 1
+            if game.hasWon { game.position.continued = true }
+        }
         if game.largest >= 2048 && game.largest > (oldTiles.map(\.value).max() ?? 0) {
             celebrate(game.largest)
-        } else {
+        } else if !automatic {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
         save()
@@ -113,7 +161,7 @@ final class GameStore: ObservableObject {
         animationTask = nil
         isAnimating = false
     }
-    func undo() { cancelAnimation(); game.undo(); syncTiles(); save() }
+    func undo() { stopAutoPlay(); cancelAnimation(); game.undo(); syncTiles(); save() }
     func restart() throws {
         var fresh = game
         fresh.newGame()
@@ -121,6 +169,7 @@ final class GameStore: ObservableObject {
     }
 
     func switchGame(to candidate: GameEngine) throws {
+        stopAutoPlay()
         var target = try candidate.validated()
         target.best = max(game.best, target.best)
         try library.write(game, to: .previous)
@@ -134,13 +183,15 @@ final class GameStore: ObservableObject {
 
 struct GameView: View {
     @StateObject private var store = GameStore()
+    @Environment(\.scenePhase) private var phase
+    @State private var backupFailed = false
     @State private var showRestart = false
     @State private var showSaves = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
     private var style: GameStyle { GameStyle(dark: scheme == .dark) }
-    private var showWin: Bool { store.game.hasWon && !store.game.position.continued }
+    private var showWin: Bool { !store.isAutoPlaying && store.game.hasWon && !store.game.position.continued }
 
     var body: some View {
         GeometryReader { geometry in
@@ -156,8 +207,7 @@ struct GameView: View {
                         directionButton(.down, "arrow.down", "向下")
                         directionButton(.right, "arrow.right", "向右")
                     }
-                    Text("滑动棋盘，合并相同数字。")
-                        .font(.subheadline).foregroundStyle(style.ink.opacity(0.77))
+                    autoControls
                     if let warning = store.warning {
                         Text(warning).font(.footnote)
                     }
@@ -166,16 +216,70 @@ struct GameView: View {
                 .frame(maxWidth: 500)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .scrollDisabled(geometry.size.height >= geometry.size.width + 310
+            .scrollDisabled(geometry.size.height >= geometry.size.width + 338
                             && typeSize <= .large && store.warning == nil)
         }
         .background(style.paper.ignoresSafeArea())
+        .onChange(of: phase) { state in
+            if state != .active { store.stopAutoPlay() }
+        }
+        .onChange(of: store.isAutoPlaying) { active in
+            UIApplication.shared.isIdleTimerDisabled = active
+        }
+        .onDisappear {
+            store.stopAutoPlay()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .alert("未能开始托管", isPresented: $backupFailed) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("托管前备份失败，当前棋局未变。请检查可用空间后重试。")
+        }
         .sheet(isPresented: $showRestart) {
             RestartView(store: store)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSaves) { SaveView(store: store) }
+    }
+
+    private var autoControls: some View {
+        let active = store.isAutoPlaying
+        let over = store.game.isOver
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Button {
+                if active {
+                    store.stopAutoPlay()
+                } else {
+                    do { try store.startAutoPlay(animated: !reduceMotion) }
+                    catch { backupFailed = true }
+                }
+            } label: {
+                Label(active ? "停止托管" : "AI 托管", systemImage: active ? "stop.fill" : "play.fill")
+                    .font(.subheadline.bold())
+                    .padding(.horizontal, 16).frame(minHeight: 46)
+                    .foregroundStyle(active ? style.onPrimary : style.primary)
+                    .background(active ? style.primary : style.surface, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(over && !active)
+            .opacity(over && !active ? 0.55 : 1)
+            .accessibilityHint(active ? "停止自动移动，保留当前局" : "自动备份当前局，托管时屏幕保持常亮")
+            Group {
+                if active {
+                    Text("已走 \(store.autoSteps) 步 · 屏幕常亮")
+                } else if over {
+                    Text("无路可走，托管已停")
+                } else {
+                    Text("开始前自动备份棋局")
+                }
+            }
+            .font(.subheadline).foregroundStyle(style.ink.opacity(0.82))
+            .frame(maxWidth: .infinity, alignment: typeSize.isAccessibilitySize ? .center : .trailing)
+        }
     }
 
     private var header: some View {
@@ -232,8 +336,8 @@ struct GameView: View {
             .accessibilityLabel("撤回上一步")
             .accessibilityValue("可撤回 \(store.game.history.count) 步")
             .accessibilityHint("恢复上一回合的棋盘和得分")
-            actionButton("存档", "tray.full", action: { showSaves = true })
-            actionButton("新游戏", "arrow.clockwise", action: { showRestart = true })
+            actionButton("存档", "tray.full", action: { store.stopAutoPlay(); showSaves = true })
+            actionButton("新游戏", "arrow.clockwise", action: { store.stopAutoPlay(); showRestart = true })
         }
         .font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.7)
         .buttonStyle(.plain)
@@ -292,7 +396,7 @@ struct GameView: View {
                     } else if store.game.canUndo {
                         Button("撤回一步") { store.undo() }.foregroundStyle(.white).buttonStyle(.borderedProminent).tint(Color(rgb: 0x304E3B))
                     }
-                    Button("新游戏") { showRestart = true }.buttonStyle(.bordered).tint(style.ink)
+                    Button("新游戏") { store.stopAutoPlay(); showRestart = true }.buttonStyle(.bordered).tint(style.ink)
                 }
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)

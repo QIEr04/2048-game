@@ -39,6 +39,7 @@ struct SaveView: View {
     @State private var importing = false
     @State private var exporting = false
     @State private var status = ""
+    private let backups: [SaveSlot] = [.beforeAuto, .previous, .upgrade]
     private let manual = SaveSlot.allCases.filter(\.manual)
 
     var body: some View {
@@ -58,13 +59,13 @@ struct SaveView: View {
                 Section("手动存档") {
                     ForEach(manual, id: \.self) { row($0) }
                 }
-                if store.library.exists(.previous) || store.library.exists(.upgrade) {
+                if backups.contains(where: { store.library.exists($0) }) {
                     Section {
-                        ForEach([SaveSlot.previous, .upgrade], id: \.self) { slot in
+                        ForEach(backups, id: \.self) { slot in
                             if store.library.exists(slot) { row(slot) }
                         }
                     } header: { Text("自动备份") }
-                      footer: { Text("读档、导入或开始新游戏时会替换「切换前的棋局」。升级备份始终保留。") }
+                      footer: { Text("每次启动 AI 会替换「托管前的棋局」。读档、导入或开始新游戏时会替换「切换前的棋局」。升级备份始终保留。") }
                 }
             }
             .navigationTitle("存档")

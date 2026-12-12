@@ -170,4 +170,108 @@ final class GameStoreTests: XCTestCase {
         store.undo()
         XCTAssertNil(store.milestone)
     }
+
+    func testAIFinalMoveStopsAndSavesWithoutRestarting() async throws {
+        let store = store()
+        // Either legal move makes 2048. Both possible spawns leave a dead board.
+        store.game.position = Position(cells: [
+            1024, 1024, 32, 64, 128, 256, 512, 16,
+            16, 32, 64, 128, 256, 512, 16, 32
+        ])
+        store.undo()
+        let initial = store.game.position
+        try store.library.write(store.game, to: .first)
+        try store.startAutoPlay(animated: true)
+        XCTAssertTrue(store.isAutoPlaying)
+        for _ in 0..<100 {
+            if !store.isAutoPlaying { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(store.isAutoPlaying)
+        XCTAssertTrue(store.game.isOver)
+        XCTAssertTrue(store.game.position.continued)
+        XCTAssertEqual(store.autoSteps, 1)
+        XCTAssertEqual(store.game.position.score, 2048)
+        XCTAssertEqual(store.game.history, [initial])
+        let dead = store.game.position
+        let decision = await AutoPlayer.choose(in: store.game)
+        XCTAssertNil(decision)
+        try store.startAutoPlay(animated: false)
+        XCTAssertFalse(store.isAutoPlaying)
+        XCTAssertEqual(store.library.read(.beforeAuto)?.game.position, initial)
+        XCTAssertEqual(store.library.read(.first)?.game.position, initial)
+        let relaunched = GameStore(library: store.library)
+        XCTAssertEqual(relaunched.game.position, dead)
+        XCTAssertFalse(relaunched.isAutoPlaying)
+        store.undo()
+        XCTAssertEqual(store.game.position, initial)
+    }
+
+    func testAIContinuesPastWinAndStopsOnUndo() async throws {
+        let store = store()
+        store.game.position = Position(cells: [2048, 4, 2, 2] + Array(repeating: 0, count: 12))
+        store.undo()
+        let before = store.game
+        try store.startAutoPlay(animated: false)
+        for _ in 0..<120 {
+            if store.autoSteps >= 2 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(store.autoSteps, 2)
+        XCTAssertTrue(store.game.position.continued)
+        XCTAssertTrue(store.isAutoPlaying)
+        store.undo()
+        let paused = store.game.position
+        XCTAssertFalse(store.isAutoPlaying)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(store.game.position, paused)
+        let backup = try XCTUnwrap(store.library.read(.beforeAuto))
+        try store.switchGame(to: backup.game)
+        XCTAssertEqual(store.game.position, before.position)
+        XCTAssertEqual(store.game.history, before.history)
+    }
+
+    func testAICancellationAndManualTakeover() async throws {
+        let store = store()
+        let initial = store.game.position
+        try store.startAutoPlay(animated: false)
+        store.stopAutoPlay()
+        XCTAssertEqual(store.game.position, initial)
+        try store.startAutoPlay(animated: true)
+        store.move(.left, animated: false)
+        let manual = store.game.position
+        XCTAssertFalse(store.isAutoPlaying)
+        XCTAssertEqual(manual.score, 4)
+        try await Task.sleep(nanoseconds: 650_000_000)
+        XCTAssertEqual(store.game.position, manual)
+        try store.startAutoPlay(animated: false)
+        try store.restart()
+        XCTAssertFalse(store.isAutoPlaying)
+        XCTAssertEqual(store.game.position.score, 0)
+        XCTAssertEqual(store.library.read(.beforeAuto)?.game.position, manual)
+    }
+
+    func testAIRequiresBackupAndPreservesExistingSlots() async throws {
+        let store = store()
+        let before = store.game.position
+        try Data([0]).write(to: store.library.directory)
+        XCTAssertThrowsError(try store.startAutoPlay(animated: false))
+        XCTAssertFalse(store.isAutoPlaying)
+        XCTAssertEqual(store.game.position, before)
+        XCTAssertEqual(SaveSlot.allCases.filter(\.manual).count, 3)
+    }
+
+    func testAIChoosesLegalMovesWithLargeTilesAndNearlyFullBoards() async throws {
+        var game = GameEngine()
+        game.position = Position(cells: [
+            32768, 8192, 4096, 2048, 128, 256, 512, 1024,
+            64, 32, 16, 8, 2, 4, 4, 2
+        ], continued: true)
+        for _ in 0..<8 {
+            let direction = await AutoPlayer.choose(in: game)
+            if game.isOver { XCTAssertNil(direction); break }
+            let legal = try XCTUnwrap(direction)
+            XCTAssertTrue(game.move(legal))
+        }
+    }
 }

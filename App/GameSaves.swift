@@ -37,7 +37,7 @@ extension GameEngine {
 }
 
 enum SaveSlot: String, CaseIterable {
-    case first, second, third, previous, upgrade
+    case first, second, third, previous, upgrade, beforeAuto
 
     var title: String {
         switch self {
@@ -46,10 +46,11 @@ enum SaveSlot: String, CaseIterable {
         case .third: return "存档三"
         case .previous: return "切换前的棋局"
         case .upgrade: return "升级前的棋局"
+        case .beforeAuto: return "托管前的棋局"
         }
     }
 
-    var manual: Bool { self != .previous && self != .upgrade }
+    var manual: Bool { self == .first || self == .second || self == .third }
 }
 
 struct Snapshot: Codable {
