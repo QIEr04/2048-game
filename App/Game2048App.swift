@@ -23,24 +23,32 @@ final class GameStore: ObservableObject {
     @Published var tiles: [RenderTile] = []
     @Published var isAnimating = false
     private var animationTask: Task<Void, Never>?
-    private let key = "quiet2048.save.v1"
+    let library: SaveLibrary
+    @Published var warning: String?
+    @Published private(set) var milestone: Int?
+    private var milestoneTask: Task<Void, Never>?
 
-    init() {
-        if let data = UserDefaults.standard.data(forKey: key),
-           let saved = try? JSONDecoder().decode(GameEngine.self, from: data),
-           ([saved.position] + saved.history).allSatisfy({ state in
-               state.cells.count == 16 && state.score >= 0 && state.cells.allSatisfy {
-                   $0 == 0 || ($0 >= 2 && $0 <= (1 << 30) && ($0 & ($0 - 1)) == 0)
-               }
-           }) {
-            game = saved
-        } else { game = GameEngine() }
+    init(library: SaveLibrary = SaveLibrary()) {
+        self.library = library
+        let launch = library.launch()
+        game = launch.game
+        warning = launch.warning
         syncTiles()
     }
 
-    func save() {
-        if let data = try? JSONEncoder().encode(game) { UserDefaults.standard.set(data, forKey: key) }
+    func save() { library.saveActive(game) }
+
+    private func celebrate(_ value: Int) {
+        milestoneTask?.cancel()
+        milestone = value
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        milestoneTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 2_500_000_000) }
+            catch { return }
+            self.milestone = nil
+        }
     }
+
     private func syncTiles() {
         tiles = game.position.cells.enumerated().compactMap { index, value in
             value == 0 ? nil : RenderTile(index: index, value: value)
@@ -52,7 +60,11 @@ final class GameStore: ObservableObject {
         let plan = game.plannedMove(direction)
         let oldTiles = tiles
         guard game.move(direction) else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if game.largest >= 2048 && game.largest > (oldTiles.map(\.value).max() ?? 0) {
+            celebrate(game.largest)
+        } else {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
         save()
         guard animated else { syncTiles(); return }
         isAnimating = true
@@ -95,78 +107,146 @@ final class GameStore: ObservableObject {
         }
     }
     private func cancelAnimation() {
+        milestoneTask?.cancel()
+        milestone = nil
         animationTask?.cancel()
         animationTask = nil
         isAnimating = false
     }
     func undo() { cancelAnimation(); game.undo(); syncTiles(); save() }
-    func restart() { cancelAnimation(); game.newGame(); syncTiles(); save() }
+    func restart() throws {
+        var fresh = game
+        fresh.newGame()
+        try switchGame(to: fresh)
+    }
+
+    func switchGame(to candidate: GameEngine) throws {
+        var target = try candidate.validated()
+        target.best = max(game.best, target.best)
+        try library.write(game, to: .previous)
+        cancelAnimation()
+        game = target
+        syncTiles()
+        save()
+    }
     func keepPlaying() { game.position.continued = true; save() }
 }
 
 struct GameView: View {
     @StateObject private var store = GameStore()
-    @State private var confirmRestart = false
+    @State private var showRestart = false
+    @State private var showSaves = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private let ink = Color(red: 0.24, green: 0.26, blue: 0.22)
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var style: GameStyle { GameStyle(dark: scheme == .dark) }
     private var showWin: Bool { store.game.hasWon && !store.game.position.continued }
 
     var body: some View {
         GeometryReader { geometry in
+            let compact = geometry.size.height < 700
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("2048").font(.system(size: 54, weight: .heavy, design: .rounded))
-                            Text("每一步，都有新可能").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        VStack(spacing: 8) {
-                            scoreLabel("得分", store.game.position.score)
-                            scoreLabel("最高分", store.game.best)
-                        }
-                    }
-                    HStack(spacing: 12) {
-                        Button(action: { store.undo() }) {
-                            Label("回撤 \(store.game.history.count)", systemImage: "arrow.uturn.backward")
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                        }
-                        .buttonStyle(.borderedProminent).tint(ink)
-                        .disabled(!store.game.canUndo)
-                        .accessibilityLabel("回撤上一步")
-                        .accessibilityHint("恢复上一回合的棋盘和得分，最多连续回撤一百步")
-                        Button(action: { confirmRestart = true }) {
-                            Label("新游戏", systemImage: "arrow.clockwise")
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                        }
-                        .buttonStyle(.bordered).tint(ink)
-                    }
+                VStack(spacing: compact ? 14 : 21) {
+                    header
+                    actions
                     board
-                    VStack(spacing: 12) {
-                        HStack(spacing: 12) {
-                            directionButton(.left, "arrow.left", "向左")
-                            directionButton(.up, "arrow.up", "向上")
-                            directionButton(.down, "arrow.down", "向下")
-                            directionButton(.right, "arrow.right", "向右")
-                        }
-                        Text("滑动棋盘，合并相同数字。\n走错了？随时回撤，慢慢来。")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }.frame(maxWidth: .infinity)
+                    HStack(spacing: 10) {
+                        directionButton(.left, "arrow.left", "向左")
+                        directionButton(.up, "arrow.up", "向上")
+                        directionButton(.down, "arrow.down", "向下")
+                        directionButton(.right, "arrow.right", "向右")
+                    }
+                    Text("滑动棋盘，合并相同数字。")
+                        .font(.subheadline).foregroundStyle(style.ink.opacity(0.77))
+                    if let warning = store.warning {
+                        Text(warning).font(.footnote)
+                    }
                 }
-                .padding(24)
+                .padding(.horizontal, 20).padding(.vertical, compact ? 12 : 20)
                 .frame(maxWidth: 500)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .scrollDisabled(geometry.size.height > 760)
+            .scrollDisabled(geometry.size.height >= geometry.size.width + 310
+                            && typeSize <= .large && store.warning == nil)
         }
-        .foregroundStyle(ink)
-        .background(Color(red: 0.97, green: 0.96, blue: 0.93).ignoresSafeArea())
-        .preferredColorScheme(.light)
-        .alert("开始新游戏？", isPresented: $confirmRestart) {
-            Button("取消", role: .cancel) {}
-            Button("重新开始", role: .destructive) { store.restart() }
-        } message: { Text("当前棋盘和回撤记录将清空，最高分会保留。") }
+        .background(style.paper.ignoresSafeArea())
+        .sheet(isPresented: $showRestart) {
+            RestartView(store: store)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showSaves) { SaveView(store: store) }
+    }
+
+    private var header: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("2048")
+                    .font(.system(size: 50, weight: .heavy, design: .rounded))
+                    .minimumScaleFactor(0.7)
+                Group {
+                    if let value = store.milestone {
+                        Label("新纪录 \(value)", systemImage: "sparkles")
+                    } else if store.game.largest >= 2048 {
+                        Label("目标 \(store.game.largest * 2)", systemImage: "flag.fill")
+                    } else {
+                        Text("每一步，都有新可能")
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(style.ink.opacity(0.83))
+                .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.7)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 6) {
+                scoreLabel("得分", store.game.position.score)
+                scoreLabel("最高分", store.game.best)
+            }.frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(style.ink)
+    }
+
+    private var actions: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Button { store.undo() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.uturn.backward")
+                    Text("撤回")
+                    Text(String(store.game.history.count))
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(style.onPrimary.opacity(0.16), in: Capsule())
+                }
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .foregroundStyle(style.onPrimary)
+                .background(style.primary, in: RoundedRectangle(cornerRadius: 13))
+            }
+            .disabled(!store.game.canUndo)
+            .opacity(store.game.canUndo ? 1 : 0.62)
+            .accessibilityLabel("撤回上一步")
+            .accessibilityValue("可撤回 \(store.game.history.count) 步")
+            .accessibilityHint("恢复上一回合的棋盘和得分")
+            actionButton("存档", "tray.full", action: { showSaves = true })
+            actionButton("新游戏", "arrow.clockwise", action: { showRestart = true })
+        }
+        .font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.7)
+        .buttonStyle(.plain)
+    }
+
+    private func actionButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) { Image(systemName: icon); Text(title) }
+                .padding(.horizontal, 5)
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .foregroundStyle(style.ink)
+                .background(style.surface, in: RoundedRectangle(cornerRadius: 13))
+        }
     }
 
     private var board: some View {
@@ -175,22 +255,14 @@ struct GameView: View {
             ZStack(alignment: .topLeading) {
                 ForEach(0..<16, id: \.self) { index in
                     RoundedRectangle(cornerRadius: 12)
-                        .fill(tileColor(0))
+                        .fill(GameStyle.tile(0))
                         .frame(width: cell, height: cell)
                         .position(x: CGFloat(index % 4) * (cell + 8) + cell / 2,
                                   y: CGFloat(index / 4) * (cell + 8) + cell / 2)
                         .accessibilityHidden(true)
                 }
                 ForEach(store.tiles) { tile in
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(tileColor(tile.value))
-                        .overlay {
-                            Text("\(tile.value)")
-                                .font(.system(size: tile.value >= 1024 ? 25 : 33, weight: .bold, design: .rounded))
-                                .minimumScaleFactor(0.35).lineLimit(1).padding(4)
-                                .foregroundStyle(tile.value >= 8 ? .white : ink)
-                        }
-                        .frame(width: cell, height: cell)
+                    TileFace(value: tile.value, side: cell)
                         .scaleEffect(tile.scale)
                         .position(x: CGFloat(tile.index % 4) * (cell + 8) + cell / 2,
                                   y: CGFloat(tile.index / 4) * (cell + 8) + cell / 2)
@@ -201,7 +273,7 @@ struct GameView: View {
         }
         .aspectRatio(1, contentMode: .fit)
         .padding(10)
-        .background(Color(red: 0.76, green: 0.77, blue: 0.71), in: RoundedRectangle(cornerRadius: 20))
+        .background(style.board, in: RoundedRectangle(cornerRadius: 20))
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 20).onEnded { gesture in
             let x = gesture.translation.width
@@ -213,51 +285,41 @@ struct GameView: View {
                 VStack(spacing: 16) {
                     Text(showWin ? "合成 2048！" : "这局很精彩")
                         .font(.title2.bold())
-                    Text(showWin ? "要继续挑战更大的数字吗？" : "回撤一步，试试另一个方向。")
+                    Text(showWin ? "要继续挑战更大的数字吗？" : "撤回一步，试试另一个方向。")
                         .font(.subheadline).multilineTextAlignment(.center)
                     if showWin {
-                        Button("继续挑战") { store.keepPlaying() }.buttonStyle(.borderedProminent).tint(ink)
+                        Button("继续挑战") { store.keepPlaying() }.foregroundStyle(.white).buttonStyle(.borderedProminent).tint(Color(rgb: 0x304E3B))
                     } else if store.game.canUndo {
-                        Button("回撤一步") { store.undo() }.buttonStyle(.borderedProminent).tint(ink)
+                        Button("撤回一步") { store.undo() }.foregroundStyle(.white).buttonStyle(.borderedProminent).tint(Color(rgb: 0x304E3B))
                     }
-                    Button("新游戏") { confirmRestart = true }.buttonStyle(.bordered).tint(ink)
+                    Button("新游戏") { showRestart = true }.buttonStyle(.bordered).tint(style.ink)
                 }
-                .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
             }
         }
     }
 
     private func scoreLabel(_ label: String, _ value: Int) -> some View {
-        HStack {
-            Text(label).font(.caption)
-            Spacer(minLength: 8)
-            Text("\(value)").font(.system(.subheadline, design: .rounded, weight: .bold))
-        }.padding(.horizontal, 10).padding(.vertical, 6)
-            .background(.white.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
-            .frame(width: 124)
+        HStack(spacing: 4) {
+            Text(label).font(.caption).fixedSize()
+            Spacer(minLength: 0)
+            Text(value.formatted())
+                .font(.system(.headline, design: .rounded, weight: .bold))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.45)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(style.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func directionButton(_ direction: Direction, _ icon: String, _ label: String) -> some View {
         Button(action: { store.move(direction, animated: !reduceMotion) }) {
-            Image(systemName: icon).frame(maxWidth: .infinity, minHeight: 44)
-        }.buttonStyle(.bordered).tint(ink).accessibilityLabel(label)
-    }
-
-    private func tileColor(_ value: Int) -> Color {
-        switch value {
-        case 0: return Color.white.opacity(0.24)
-        case 2: return Color(red: 0.92, green: 0.92, blue: 0.85)
-        case 4: return Color(red: 0.86, green: 0.89, blue: 0.74)
-        case 8: return Color(red: 0.53, green: 0.65, blue: 0.43)
-        case 16: return Color(red: 0.38, green: 0.56, blue: 0.36)
-        case 32: return Color(red: 0.27, green: 0.47, blue: 0.36)
-        case 64: return Color(red: 0.17, green: 0.38, blue: 0.32)
-        case 128: return Color(red: 0.74, green: 0.57, blue: 0.24)
-        case 256: return Color(red: 0.71, green: 0.48, blue: 0.18)
-        case 512: return Color(red: 0.69, green: 0.38, blue: 0.19)
-        case 1024: return Color(red: 0.63, green: 0.30, blue: 0.19)
-        default: return Color(red: 0.38, green: 0.28, blue: 0.24)
-        }
+            Image(systemName: icon)
+                .font(.title3.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .foregroundStyle(style.ink)
+                .background(style.surface, in: RoundedRectangle(cornerRadius: 13))
+        }.buttonStyle(.plain).accessibilityLabel(label)
     }
 }
